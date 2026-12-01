@@ -107,7 +107,8 @@ jobs:
           cat > $D/Reverb.kt <<'EOF'
           package com.example.concerthall
 
-                    class Reverb(private val sr: Int, private val rt60: Float, damp: Float, preMs: Float, early: Float, private val wet: Float) {
+          class Reverb(private val sr: Int, private val rt60: Float, damp: Float, preMs: Float, early: Float, private val wet: Float) {
+              private class Comb(val n: Int, val g: Float) {
                   val b = FloatArray(n); var i = 0; var s = 0f
                   fun p(x: Float, d: Float): Float {
                       val o = b[i]; s = o * (1 - d) + s * d; b[i] = x + s * g
@@ -352,7 +353,7 @@ jobs:
                       text = "Oʻz algoritm: ovozni ushlashni boshlash"
                       setOnClickListener {
                           if (Build.VERSION.SDK_INT < 29) {
-                              Toast.makeText(context, "Android 10+ kerak", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this@MainActivity, "Android 10+ kerak", Toast.LENGTH_LONG).show()
                           } else {
                               val m = getSystemService(MediaProjectionManager::class.java)
                               startActivityForResult(m.createScreenCaptureIntent(), 7)
@@ -366,13 +367,13 @@ jobs:
                   presets.forEach { (name, v) ->
                       root.addView(Button(this).apply { text = name; setOnClickListener { Eng.preset(v); recreate() } })
                   }
-                  fun sl(name: String, min: Float, max: Float, init: Float, set: (Float) -> Unit) {
+                  fun sl(name: String, lo: Float, hi: Float, init: Float, set: (Float) -> Unit) {
                       root.addView(TextView(this).apply { text = name })
                       root.addView(SeekBar(this).apply {
-                          this.max = 1000; progress = ((init - min) / (max - min) * 1000).toInt()
+                          this.max = 1000; progress = ((init - lo) / (hi - lo) * 1000).toInt()
                           setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                               override fun onProgressChanged(b: SeekBar?, p: Int, u: Boolean) {
-                                  if (u) { set(min + (max - min) * p / 1000f); Eng.update() }
+                                  if (u) { set(lo + (hi - lo) * p / 1000f); Eng.update() }
                               }
                               override fun onStartTrackingTouch(b: SeekBar?) {}
                               override fun onStopTrackingTouch(b: SeekBar?) {}
@@ -383,23 +384,4 @@ jobs:
                   sl("Dastlabki kechikish (ms)", 0f, 200f, Eng.pre) { Eng.pre = it }
                   sl("Yuqori chastota soʻnishi", 0f, 1f, Eng.damp) { Eng.damp = it }
                   sl("Dastlabki aks-sadolar", 0f, 1f, Eng.early) { Eng.early = it }
-                  sl("Effekt darajasi", 0f, 1f, Eng.wet) { Eng.wet = it }
-                                    setContentView(ScrollView(this).apply { addView(root) })
-              }
-
-              override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
-                  super.onActivityResult(rc, res, data)
-                  if (rc == 7 && res == RESULT_OK && data != null) {
-                      startForegroundService(Intent(this, CaptureService::class.java)
-                          .putExtra("code", res).putExtra("data", data))
-                  }
-              }
-          }
-          EOF
-      - name: APK yigish
-        run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ConcertHall-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-        
+                  sl("Effekt darajasi", 0f, 1f, Eng.wet)
