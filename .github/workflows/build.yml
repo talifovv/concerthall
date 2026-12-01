@@ -107,8 +107,7 @@ jobs:
           cat > $D/Reverb.kt <<'EOF'
           package com.example.concerthall
 
-          class Reverb(sr: Int, rt60: Float, damp: Float, preMs: Float, early: Float, private val wet: Float) {
-              private class Comb(val n: Int, val g: Float) {
+                    class Reverb(private val sr: Int, private val rt60: Float, damp: Float, preMs: Float, early: Float, private val wet: Float) {
                   val b = FloatArray(n); var i = 0; var s = 0f
                   fun p(x: Float, d: Float): Float {
                       val o = b[i]; s = o * (1 - d) + s * d; b[i] = x + s * g
