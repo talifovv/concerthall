@@ -385,4 +385,22 @@ jobs:
                   sl("Yuqori chastota soʻnishi", 0f, 1f, Eng.damp) { Eng.damp = it }
                   sl("Dastlabki aks-sadolar", 0f, 1f, Eng.early) { Eng.early = it }
                   sl("Effekt darajasi", 0f, 1f, Eng.wet) { Eng.wet = it }
+                                    setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onActivityResult(rc: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(rc, res, data)
+                  if (rc == 7 && res == RESULT_OK && data != null) {
+                      startForegroundService(Intent(this, CaptureService::class.java)
+                          .putExtra("code", res).putExtra("data", data))
+                  }
+              }
+          }
+          EOF
+      - name: APK yigish
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ConcertHall-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
         
