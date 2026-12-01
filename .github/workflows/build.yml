@@ -1,1 +1,388 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Loyiha fayllarini yaratish
+        run: |
+          D=app/src/main/java/com/example/concerthall
+          mkdir -p $D
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ConcertHall"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.concerthall"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.concerthall"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Concert Hall"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".FxService" android:exported="false"
+                      android:foregroundServiceType="mediaPlayback"/>
+                  <service android:name=".CaptureService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          EOF
+          cat > $D/Fx.kt <<'EOF'
+          package com.example.concerthall
 
+          import android.media.audiofx.EnvironmentalReverb
+
+          object Fx {
+              var on = true
+              var decay = 4200; var level = 0; var room = -500; var hf = 800
+              var dens = 1000; var diff = 1000; var refD = 50; var revD = 80
+              private val fx = mutableMapOf<Int, EnvironmentalReverb>()
+
+              fun open(s: Int) {
+                  close(s)
+                  try { fx[s] = EnvironmentalReverb(0, s); apply() } catch (_: Exception) {}
+              }
+              fun close(s: Int) {
+                  fx.remove(s)?.let { try { it.release() } catch (_: Exception) {} }
+              }
+              fun apply() = fx.values.forEach { r ->
+                  try {
+                      r.decayTime = decay; r.reverbLevel = level.toShort(); r.roomLevel = room.toShort()
+                      r.decayHFRatio = hf.toShort(); r.density = dens.toShort(); r.diffusion = diff.toShort()
+                      r.reflectionsDelay = refD; r.reverbDelay = revD
+                      r.enabled = on
+                  } catch (_: Exception) {}
+              }
+          }
+          EOF
+          cat > $D/Reverb.kt <<'EOF'
+          package com.example.concerthall
+
+          class Reverb(sr: Int, rt60: Float, damp: Float, preMs: Float, early: Float, private val wet: Float) {
+              private class Comb(val n: Int, val g: Float) {
+                  val b = FloatArray(n); var i = 0; var s = 0f
+                  fun p(x: Float, d: Float): Float {
+                      val o = b[i]; s = o * (1 - d) + s * d; b[i] = x + s * g
+                      if (++i == n) i = 0
+                      return o
+                  }
+              }
+              private class Ap(val n: Int) {
+                  val b = FloatArray(n); var i = 0
+                  fun p(x: Float): Float {
+                      val o = b[i]; val y = -x + o; b[i] = x + o * 0.5f
+                      if (++i == n) i = 0
+                      return y
+                  }
+              }
+              private val sc = sr / 44100f
+              private val ls = 0.8f + rt60 * 0.1f
+              private fun mk(base: Int) = maxOf(8, (base * sc * ls).toInt())
+              private val tun = intArrayOf(1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617)
+              private fun g(n: Int) = Math.pow(10.0, -3.0 * n / (sr * rt60)).toFloat()
+              private val cL = tun.map { val n = mk(it); Comb(n, g(n)) }
+              private val cR = tun.map { val n = mk(it + 23); Comb(n, g(n)) }
+              private val aL = intArrayOf(556, 441, 341, 225).map { Ap(mk(it)) }
+              private val aR = intArrayOf(556, 441, 341, 225).map { Ap(mk(it + 23)) }
+              private val d = damp * 0.7f
+              private val rn = (sr * 0.4f).toInt()
+              private val rL = FloatArray(rn); private val rR = FloatArray(rn)
+              private var pos = 0
+              private val preS = (preMs * sr / 1000f).toInt().coerceIn(0, rn - 1)
+              private val es = 0.6f + rt60 / 6f
+              private val tL = intArrayOf(11, 19, 29, 41, 53, 67).map { (it * es * sr / 1000f).toInt() }
+              private val tR = intArrayOf(13, 23, 31, 47, 59, 71).map { (it * es * sr / 1000f).toInt() }
+              private val tG = floatArrayOf(0.8f, -0.7f, 0.6f, -0.5f, 0.4f, -0.3f)
+              private val ea = early * 0.5f
+
+              fun process(l: Float, r: Float, out: FloatArray) {
+                  rL[pos] = l; rR[pos] = r
+                  val pi = (pos - preS + rn) % rn
+                  val inp = (rL[pi] + rR[pi]) * 0.015f
+                  var a = 0f; for (c in cL) a += c.p(inp, d)
+                  var b = 0f; for (c in cR) b += c.p(inp, d)
+                  for (x in aL) a = x.p(a)
+                  for (x in aR) b = x.p(b)
+                  var eL = 0f; var eR = 0f
+                  for (k in tG.indices) {
+                      eL += rL[(pos - tL[k] + rn) % rn] * tG[k]
+                      eR += rR[(pos - tR[k] + rn) % rn] * tG[k]
+                  }
+                  out[0] = (a * 3f + eL * ea) * wet
+                  out[1] = (b * 3f + eR * ea) * wet
+                  pos = (pos + 1) % rn
+              }
+          }
+          EOF
+          cat > $D/Eng.kt <<'EOF'
+          package com.example.concerthall
+
+          object Eng {
+              @Volatile var on = true
+              @Volatile var rv: Reverb? = null
+              var size = 4.2f; var pre = 50f; var damp = 0.5f; var early = 0.7f; var wet = 0.6f
+
+              fun update() {
+                  Fx.on = on
+                  Fx.decay = (size * 1000).toInt().coerceIn(300, 20000)
+                  Fx.level = (2000 * Math.log10(wet.coerceAtLeast(0.01f).toDouble())).toInt().coerceIn(-9000, 0)
+                  Fx.hf = (1000 - damp * 800).toInt().coerceIn(100, 2000)
+                  Fx.refD = pre.toInt().coerceIn(0, 300)
+                  Fx.room = (-3000 * (1 - early)).toInt().coerceIn(-9000, 0)
+                  Fx.apply()
+                  rv = Reverb(44100, size, damp, pre, early, wet)
+              }
+              fun preset(a: FloatArray) { size = a[0]; pre = a[1]; damp = a[2]; early = a[3]; wet = a[4]; update() }
+          }
+          EOF
+          cat > $D/FxService.kt <<'EOF'
+          package com.example.concerthall
+
+          import android.app.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.media.audiofx.AudioEffect
+          import android.os.Build
+          import android.os.IBinder
+
+          class FxService : Service() {
+              private val rec = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val id = i.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
+                      if (id < 0) return
+                      if (i.action == AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION) Fx.open(id) else Fx.close(id)
+                  }
+              }
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("fx", "Concert Hall", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "fx").setContentTitle("Concert Hall ishlayapti")
+                      .setSmallIcon(android.R.drawable.ic_media_play).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  else startForeground(1, n)
+                  val f = IntentFilter().apply {
+                      addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                      addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(rec, f, Context.RECEIVER_EXPORTED)
+                  else registerReceiver(rec, f)
+              }
+              override fun onDestroy() { unregisterReceiver(rec); super.onDestroy() }
+              override fun onBind(i: Intent?): IBinder? = null
+          }
+          EOF
+          cat > $D/CaptureService.kt <<'EOF'
+          package com.example.concerthall
+
+          import android.app.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.Process
+
+          class CaptureService : Service() {
+              @Volatile private var run = false
+              private var th: Thread? = null
+              private var mp: MediaProjection? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i == null) { stopSelf(); return START_NOT_STICKY }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("cap", "Concert Hall ovoz", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "cap").setContentTitle("Concert Hall: ovoz qayta ishlanmoqda")
+                      .setSmallIcon(android.R.drawable.ic_media_play).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  else startForeground(2, n)
+                  val data = i.getParcelableExtra<Intent>("data")
+                  if (data == null || Build.VERSION.SDK_INT < 29) { stopSelf(); return START_NOT_STICKY }
+                  mp = getSystemService(MediaProjectionManager::class.java).getMediaProjection(i.getIntExtra("code", 0), data)
+                  mp!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, null)
+                  Eng.update()
+                  run = true
+                  th = Thread { loop() }.also { it.start() }
+                  return START_NOT_STICKY
+              }
+
+              private fun loop() {
+                  var rec: AudioRecord? = null
+                  var tr: AudioTrack? = null
+                  try {
+                      val cfg = AudioPlaybackCaptureConfiguration.Builder(mp!!)
+                          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                          .excludeUid(Process.myUid())
+                          .build()
+                      val inF = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                          .setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
+                      rec = AudioRecord.Builder().setAudioFormat(inF).setAudioPlaybackCaptureConfig(cfg)
+                          .setBufferSizeInBytes(AudioRecord.getMinBufferSize(44100, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 4)
+                          .build()
+                      val outF = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                          .setSampleRate(44100).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
+                      tr = AudioTrack.Builder()
+                          .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                          .setAudioFormat(outF)
+                          .setBufferSizeInBytes(AudioTrack.getMinBufferSize(44100, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) * 4)
+                          .setTransferMode(AudioTrack.MODE_STREAM).build()
+                      rec.startRecording(); tr.play()
+                      val buf = ShortArray(2048)
+                      val out = FloatArray(2)
+                      while (run) {
+                          val n = rec.read(buf, 0, buf.size)
+                          if (n <= 0) continue
+                          val rv = Eng.rv
+                          if (Eng.on && rv != null) {
+                              var k = 0
+                              while (k + 1 < n) {
+                                  rv.process(buf[k] / 32768f, buf[k + 1] / 32768f, out)
+                                  buf[k] = (out[0].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                  buf[k + 1] = (out[1].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                  k += 2
+                              }
+                          } else java.util.Arrays.fill(buf, 0, n, 0.toShort())
+                          tr.write(buf, 0, n)
+                      }
+                  } catch (_: Exception) {
+                  } finally {
+                      try { rec?.stop() } catch (_: Exception) {}
+                      rec?.release()
+                      try { tr?.stop() } catch (_: Exception) {}
+                      tr?.release()
+                  }
+              }
+
+              override fun onDestroy() {
+                  run = false
+                  try { mp?.stop() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+              override fun onBind(i: Intent?): IBinder? = null
+          }
+          EOF
+          cat > $D/MainActivity.kt <<'EOF'
+          package com.example.concerthall
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val presets = linkedMapOf(
+                  "Katta zal" to floatArrayOf(3.2f, 35f, 0.45f, 0.6f, 0.55f),
+                  "Concert Hall" to floatArrayOf(4.2f, 50f, 0.5f, 0.7f, 0.6f),
+                  "Sobor" to floatArrayOf(8f, 80f, 0.6f, 0.4f, 0.65f),
+                  "Kichik zal" to floatArrayOf(1.5f, 15f, 0.4f, 0.8f, 0.4f),
+                  "Stadion" to floatArrayOf(6f, 110f, 0.3f, 0.9f, 0.5f)
+              )
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                  Eng.update()
+                  startForegroundService(Intent(this, FxService::class.java))
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 80, 40, 40) }
+                  root.addView(Switch(this).apply {
+                      text = "Concert Hall effekti"; textSize = 20f; isChecked = Eng.on
+                      setOnCheckedChangeListener { _, c -> Eng.on = c; Eng.update() }
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Spotify uchun: shu ilova ochiq tursin, qoʻshiqni qaytadan boshlang (tizim effekti)."
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Oʻz algoritm: ovozni ushlashni boshlash"
+                      setOnClickListener {
+                          if (Build.VERSION.SDK_INT < 29) {
+                              Toast.makeText(context, "Android 10+ kerak", Toast.LENGTH_LONG).show()
+                          } else {
+                              val m = getSystemService(MediaProjectionManager::class.java)
+                              startActivityForResult(m.createScreenCaptureIntent(), 7)
+                          }
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Ovozni ushlashni toʻxtatish"
+                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
+                  })
+                  presets.forEach { (name, v) ->
+                      root.addView(Button(this).apply { text = name; setOnClickListener { Eng.preset(v); recreate() } })
+                  }
+                  fun sl(name: String, min: Float, max: Float, init: Float, set: (Float) -> Unit) {
+                      root.addView(TextView(this).apply { text = name })
+                      root.addView(SeekBar(this).apply {
+                          this.max = 1000; progress = ((init - min) / (max - min) * 1000).toInt()
+                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(b: SeekBar?, p: Int, u: Boolean) {
+                                  if (u) { set(min + (max - min) * p / 1000f); Eng.update() }
+                              }
+                              override fun onStartTrackingTouch(b: SeekBar?) {}
+                              override fun onStopTrackingTouch(b: SeekBar?) {}
+                          })
+                      })
+                  }
+                  sl("Zal oʻlchami (aks-sado, soniya)", 0.3f, 10f, Eng.size) { Eng.size = it }
+                  sl("Dastlabki kechikish (ms)", 0f, 200f, Eng.pre) { Eng.pre = it }
+                  sl("Yuqori chastota soʻnishi", 0f, 1f, Eng.damp) { Eng.damp = it }
+                  sl("Dastlabki aks-sadolar", 0f, 1f, Eng.early) { Eng.early = it }
+                  sl("Effekt darajasi", 0f, 1f, Eng.wet) { Eng.wet = it }
+        
